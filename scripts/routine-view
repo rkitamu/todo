@@ -1,0 +1,228 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["rich>=13"]
+# ///
+"""routine.md を、今日の分 → 超過 → それ以外 の順に色付きで表示する。
+ファイルの変更と日付の変更（0 時）で自動再描画。
+
+usage: routine-view [path/to/routine.md] [--once]
+  操作は todo-view と同じ。q / Ctrl-C で終了。r で手動再描画。Ctrl-E で $EDITOR を開いて編集。
+  スクロール: j/k・↑↓（1 行）、Space/b・PgDn/PgUp（1 画面）、g/G・Home/End（先頭/末尾）。
+"""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import os
+import re
+import select
+import termios
+import tty
+from datetime import date, datetime
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+from rich import box
+from rich.console import Console, Group
+from rich.segment import Segment
+from rich.table import Table
+from rich.text import Text
+
+import routine_lib as lib
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+
+
+def load_todo_view():
+    """色の設定・スクロール・編集は todo-view のものをそのまま使う（拡張子が無いので直接読み込む）。"""
+    loader = SourceFileLoader("todo_view", str(SCRIPT_DIR / "todo-view"))
+    module = module_from_spec(spec_from_loader("todo_view", loader))
+    sys.modules["todo_view"] = module  # dataclass が参照する
+    loader.exec_module(module)
+    return module
+
+
+tv = load_todo_view()
+
+HEADERS = ("id", "name", "when", "state", "next", "last")
+GROUPS = [("today", "今日の分", "bold red"), ("overdue", "超過", "bold yellow"),
+          ("other", "それ以外", "bold white"), ("error", "書式エラー", "bold magenta")]
+
+
+def fmt_day(d: date | None, today: date) -> str:
+    if d is None:
+        return "-"
+    return f"{d:%m/%d}({lib.WEEKDAYS[d.weekday()]})" if d.year == today.year else f"{d}"
+
+
+def state_text(state: lib.State, cfg: dict) -> Text:
+    if state.done_today:
+        return Text("済")
+    if state.error:
+        return Text(state.error, style="bold magenta")
+    if state.overdue_days:
+        label = "今日 " if state.scheduled_today else ""
+        return Text(f"{label}({state.overdue_days}日超過)", style=cfg["due"]["overdue"])
+    if state.scheduled_today:
+        return Text("今日", style="bold")
+    return Text("-", style="dim")
+
+
+def render(path: Path, cfg: dict, today: date, width: int = 120):
+    if not path.exists():
+        return Text.assemble(
+            (f"{path} がまだありません\n\n", "bold yellow"),
+            "todo エージェントに「毎日○○する routine を足して」と頼むか、次の形で作ってください。\n\n",
+            ("# Routine\n\n"
+             "| id | name | when | start | last |\n"
+             "|----|------|------|-------|------|\n"
+             "| r1 | 植物に水をやる | 毎日 | - | - |\n", "dim"),
+        )
+    items = [(r.cells, lib.evaluate(r.cells, today)) for r in lib.parse(path.read_text(encoding="utf-8"))]
+    # id の重複は、どの行を済みにするか決まらないので書式エラーにする
+    ids = [c.get("id") for c, _ in items]
+    for c, st in items:
+        if not st.error and ids.count(c.get("id")) > 1:
+            st.error = "id が重複しています"
+    today_items = [st for _, st in items if st.group == "today"]
+    header = Text.assemble(
+        ("ROUTINE ", "bold"), f"今日 {sum(st.done_today for st in today_items)}/{len(today_items)} 済",
+        (f"   {today:%Y-%m-%d}({lib.WEEKDAYS[today.weekday()]})"
+         f"  updated {datetime.fromtimestamp(path.stat().st_mtime):%H:%M:%S}", "dim"),
+    )
+    # グループをまたいで列幅をそろえる
+    cells = [[c.get("id", ""), c.get("name", ""), c.get("when", ""),
+              state_text(st, cfg), fmt_day(st.next_date, today), c.get("last", "")] for c, st in items]
+    widths = [max([Text(h).cell_len] + [r[i].cell_len if isinstance(r[i], Text) else Text(r[i]).cell_len
+                                        for r in cells])
+              for i, h in enumerate(HEADERS)]
+    widths[3] = min(widths[3], 20)  # エラーの文は長いので折り返す
+    # 端末幅に収まらない分は名前列を縮める（罫線と余白は 1 列につき 3、右端に 1）。
+    # それでも狭ければ last・next・when の順に列を隠す
+    shown = list(range(len(HEADERS)))
+    room = lambda: width - 1 - 3 * len(shown) - sum(widths[i] for i in shown if i != 1)
+    for i in (5, 4, 2):
+        if room() < min(widths[1], 16):
+            shown.remove(i)
+    widths[1] = max(8, min(widths[1], room()))
+    parts = [header, Text("")]
+    for key, title, style in GROUPS:
+        rows = [(row, st) for row, (_, st) in zip(cells, items) if st.group == key]
+        if key == "error" and not rows:
+            continue
+        parts.append(Text(f"■ {title}  ({len(rows)})", style=style))
+        if not rows:
+            parts += [Text("  ―", style="dim"), Text("")]
+            continue
+        t = Table(box=box.ROUNDED, padding=(0, 1), header_style="dim",
+                  border_style=cfg["border"], show_lines=True)
+        for i in shown:
+            name = HEADERS[i]
+            t.add_column(name, width=widths[i], overflow="fold", justify="right" if name == "id" else "left")
+        for row, st in rows:
+            dim = st.done_today and not st.error
+            # セルの文字は Text にして、name の [..] などが装飾として読まれないようにする
+            row = [c if isinstance(c, Text) else Text(c) for c in row]
+            if not dim:
+                row[0].stylize("cyan")
+            t.add_row(*(row[i] for i in shown), style="dim" if dim else "")
+        parts += [t, Text("")]
+    return Group(*parts)
+
+
+def stamp(path: Path):
+    vals = []
+    for p in (path, tv.CONFIG_PATH, tv.LOCAL_CONFIG_PATH):
+        try:
+            vals.append(p.stat().st_mtime_ns)
+        except FileNotFoundError:
+            vals.append(0)
+    return tuple(vals)
+
+
+def draw(path: Path, width: int, today: date):
+    try:
+        return render(path, tv.load_config(), today, width)
+    except Exception as e:  # 書きかけのファイル等で落ちないように
+        return Text(f"描画エラー: {e}", style="bold red")
+
+
+def main() -> int:
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    path = Path(args[0]).expanduser().resolve() if args else REPO_ROOT / "data" / "routine.md"
+    console = Console()
+
+    if "--once" in sys.argv or not sys.stdin.isatty():
+        console.print(draw(path, console.width, date.today()))
+        return 0
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    lines: list[list[Segment]] = []
+    offset = 0
+    try:
+        tty.setcbreak(fd)
+        quit_ = False
+        while not quit_:
+            want_edit = False
+            last = None  # 画面に入り直したら必ず描き直す
+            with console.screen(hide_cursor=True) as screen:
+                # ホイールを ↑↓ に変換してもらう（alternate scroll mode）
+                sys.stdout.write("\x1b[?1007h")
+                sys.stdout.flush()
+                while True:
+                    size = os.get_terminal_size()
+                    today = date.today()
+                    cur = (stamp(path), size, today)
+                    dirty = False
+                    if cur != last:
+                        last = cur
+                        lines = console.render_lines(
+                            draw(path, size.columns, today),
+                            console.options.update(width=size.columns, height=None), pad=False)
+                        dirty = True
+                    else:
+                        if not select.select([fd], [], [], 0.5)[0]:
+                            continue
+                        data = os.read(fd, 64)
+                        # エスケープシーケンスが分かれて届いたときのために、続きを少しだけ待つ
+                        if re.search(rb"\x1b(\[[0-9;]*)?$", data) and select.select([fd], [], [], 0.02)[0]:
+                            data += os.read(fd, 64)
+                        for key in tv.split_keys(data):
+                            if key in (b"q", b"Q"):
+                                quit_ = True
+                            elif key == b"r":
+                                last = None
+                            elif key == b"\x05":  # Ctrl-E
+                                want_edit = True
+                            elif key in tv.SCROLL_KEYS:
+                                page = max(1, size.lines - 2)
+                                step = tv.SCROLL_KEYS[key]
+                                offset += {"page": page, "-page": -page,
+                                           "top": -len(lines), "end": len(lines)}.get(step, step)
+                                dirty = True
+                        if quit_ or want_edit:
+                            break
+                    # 最終行は案内に使うので、本文は height - 1 行まで
+                    max_off = len(lines) - (size.lines - 1) if len(lines) > size.lines else 0
+                    offset = min(max(0, offset), max_off)
+                    if dirty:
+                        screen.update(tv.Viewport(lines, offset, size.lines))
+            # alternate screen を抜けてからエディタに端末を渡す
+            if want_edit:
+                tv.edit(path, fd, old)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

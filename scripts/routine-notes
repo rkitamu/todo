@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# routine の template と記録を id の数字順（r1, r2, …, r10）に並べて選び、leaf で開く。leaf を閉じると一覧に戻る。
+#
+#   routine-notes                 このリポジトリの data/routines
+#   routine-notes <routines_dir>  別の routines ディレクトリ（demo/routines など）
+#
+# routine ごとに template、記録（新しい順）の順で並ぶ。操作は todo-notes と同じ。
+# ディレクトリや記録がまだ無くても起動する（できたら Ctrl-R で出る）。
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+
+# fzf の reload から呼ばれる: 一覧を「相対パス<TAB>表示」で出す
+if [[ "${1:-}" == "--list" ]]; then
+  dir="$2"
+  [[ -d "$dir" ]] || exit 0
+  find "$dir" -mindepth 1 -maxdepth 1 -type d -name 'r[0-9]*-*' -exec basename {} \; | sort -V | while IFS= read -r d; do
+    id="${d%%-*}"
+    [[ "$id" =~ ^r[0-9]+$ ]] || continue
+    # 表示は template の 1 行目の見出し。無ければ slug
+    title=""
+    if [[ -f "$dir/$d/template.md" ]]; then
+      title="$(sed -n '1{s/^#[[:space:]]*//;p;q;}' "$dir/$d/template.md")"
+      title="${title//$'\t'/ }"
+    fi
+    [[ -n "$title" ]] || title="${d#*-}"
+    if [[ -f "$dir/$d/template.md" ]]; then
+      printf '%s\t%4s  %-10s  %s\n' "$d/template.md" "$id" template "$title"
+    fi
+    if [[ -d "$dir/$d/log" ]]; then
+      find "$dir/$d/log" -mindepth 1 -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md' -exec basename {} .md \; |
+        sort -r | while IFS= read -r day; do
+          printf '%s\t%4s  %-10s  %s\n' "$d/log/$day.md" "$id" "$day" "$title"
+        done
+    fi
+  done
+  exit 0
+fi
+
+DIR="$(readlink -m "${1:-$REPO/data/routines}")"
+for c in fzf leaf; do
+  command -v "$c" >/dev/null || { echo "error: $c が見つかりません" >&2; exit 1; }
+done
+
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+list_cmd="$(printf '%q --list %q' "$self" "$DIR")"
+
+while true; do
+  # --tiebreak=index: 空のクエリでは id 順のまま、絞り込み時も同点なら id 順
+  rc=0
+  sel="$(eval "$list_cmd" | fzf \
+    --delimiter=$'\t' --with-nth=2 --tiebreak=index \
+    --layout=reverse --prompt='routine> ' \
+    --header='Enter: 開く  Ctrl-R: 再読込  Ctrl-P: プレビュー  Esc: 終了' \
+    --preview "[ -z {1} ] || leaf --inline ansi:\$FZF_PREVIEW_COLUMNS $(printf '%q' "$DIR")/{1}" \
+    --preview-window='right,50%,<90(hidden)' \
+    --bind "ctrl-r:reload($list_cmd)" --bind 'ctrl-p:toggle-preview')" || rc=$?
+  [[ $rc -ne 1 ]] || continue # 該当なし（1 件も無いときの Enter など）なら一覧に戻る
+  [[ $rc -eq 0 ]] || exit 0
+  f="${sel%%$'\t'*}"
+  [[ -n "$f" ]] || continue
+
+  # herdr 上なら、leaf の画面にファイル名が出たら Shift+M を送ってマウスキャプチャを切る
+  if [[ -n "${HERDR_PANE_ID:-}" ]] && command -v herdr >/dev/null; then
+    ( herdr pane wait-output "$HERDR_PANE_ID" --match "${f##*/}" --timeout 5000 >/dev/null 2>&1 &&
+        herdr pane send-text "$HERDR_PANE_ID" "M" >/dev/null 2>&1 ) &
+  fi
+  leaf --watch "$DIR/$f" || true
+done
