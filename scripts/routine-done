@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""routine を今日済みにする（routine.md の last を今日にする）。コミットはしない。
+
+usage: routine-done <id> [data_dir]
+
+routines/<id>-<slug>/template.md があれば、今日の記録 log/YYYY-MM-DD.md を template から作り、
+新しい 30 件だけを残す。今日の記録が既にあれば上書きしない。
+"""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+from datetime import date
+from pathlib import Path
+
+from routine_lib import RoutineError, mark_done
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if len(args) not in (1, 2) or args[0].startswith("-"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    data_dir = Path(args[1]).expanduser() if len(args) == 2 else REPO_ROOT / "data"
+    today = date.today()
+    try:
+        log = mark_done(data_dir, args[0], today)
+    except (RoutineError, OSError, UnicodeDecodeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(f"{args[0]} を {today} に済みにしました")
+    if log:
+        print(f"記録: {log}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

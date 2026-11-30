@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
-# herdr に todo ワークスペースを作り、todo-view・todo-notes と ToDo の Claude を起動する。
-# ワークスペースが既にあれば、todo-view・todo-notes が止まっているペインでそれだけを起動し直す。
+# herdr に todo ワークスペースを作り、ToDo タブで todo-view・todo-notes と ToDo の Claude を、
+# Routine タブで routine-view・routine-notes を起動する。
+# ワークスペースが既にあれば、Routine タブが無ければ足し、ビューアが止まっているペインでそれだけを起動し直す。
 # 使い方: contrib/herdr/todo-herdr
 set -euo pipefail
 
 todo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 workspace_id="$(herdr workspace list | jq -r '.result.workspaces[] | select(.label == "todo") | .workspace_id' | head -n 1)"
+
+# NOTE: 2 つのペインは cwd で見分ける（下の分岐）ため、左は todo_dir、右は data/ にする。data/routines はまだ無いことがある。
+create_routine_tab() {
+  local created
+  created="$(herdr tab create --workspace "$1" --cwd "$todo_dir" --label Routine --no-focus)"
+  routine_pane_id="$(jq -r .result.root_pane.pane_id <<<"$created")"
+  routine_notes_pane_id="$(herdr pane split "$routine_pane_id" --direction right --ratio 0.61 --cwd "$todo_dir/data" --no-focus | jq -r .result.pane.pane_id)"
+}
 
 if [[ -z "$workspace_id" ]]; then
   created="$(herdr workspace create --cwd "$todo_dir" --label todo --no-focus)"
@@ -17,6 +26,8 @@ if [[ -z "$workspace_id" ]]; then
   herdr pane swap --source-pane "$todo_notes_pane_id" --target-pane "$todo_agent_pane_id" >/dev/null
   # NOTE: 入れ替えると左下のペインが選ばれるため、ToDo の一覧の左上に戻す。
   herdr pane focus --pane "$todo_notes_pane_id" --direction up >/dev/null
+  # NOTE: エージェントの起動時フックもこのスクリプトを呼び、タブが無ければ足すため、エージェントより先に作る。
+  create_routine_tab "$(jq -r .result.workspace.workspace_id <<<"$created")"
   herdr agent rename todo --clear >/dev/null 2>&1 || true
   eval "hub_args=(${HUB_CLAUDE_ARGS:-})"
   # NOTE: data/ ごとの運用を、エージェントが読むかどうかに任せず起動時に渡す。
@@ -33,15 +44,37 @@ if [[ -z "$workspace_id" ]]; then
   done
 else
   # NOTE: herdr の再起動ではペインの配置と cwd は戻るがビューアは戻らないため、cwd でペインを見分ける。
-  panes_json="$(herdr pane list | jq -c --arg w "$workspace_id" '[.result.panes[] | select(.workspace_id == $w)]')"
-  todo_pane_id="$(jq -r --arg c "$todo_dir" '.[] | select(.agent == null and .cwd == $c) | .pane_id' <<<"$panes_json" | head -n 1)"
-  todo_notes_pane_id="$(jq -r --arg c "$todo_dir/data/notes" '.[] | select(.cwd == $c) | .pane_id' <<<"$panes_json" | head -n 1)"
+  #       cwd だけでは他のタブ（Routine や crew のタブ）のペインと取り違えるので、先にタブで絞る。
+  tabs_json="$(herdr tab list --workspace "$workspace_id")"
+  panes_json="$(herdr pane list)"
+  tab_id() { jq -r --arg l "$1" '[.result.tabs[] | select(.label == $l) | .tab_id][0] // empty' <<<"$tabs_json"; }
+  # pane_id <tab_id> <cwd>: そのタブの、cwd が一致してエージェントのいないペイン
+  pane_id() {
+    jq -r --arg t "$1" --arg c "$2" '[.result.panes[] | select(.tab_id == $t and .agent == null and .cwd == $c) | .pane_id][0] // empty' <<<"$panes_json"
+  }
+  todo_tab_id="$(tab_id ToDo)"
+  # NOTE: このスクリプトは Claude の起動時フックからも呼ばれる。crew の worktree などの別の checkout から
+  #       呼ばれたときに手を出さないよう、ToDo タブがこの checkout のものでなければ何もしない。
+  jq -e --arg t "$todo_tab_id" --arg d "$todo_dir" \
+    '.result.panes | any(.tab_id == $t and (.cwd == $d or .cwd == $d + "/data/notes"))' <<<"$panes_json" >/dev/null || exit 0
+  todo_pane_id="$(pane_id "$todo_tab_id" "$todo_dir")"
+  todo_notes_pane_id="$(pane_id "$todo_tab_id" "$todo_dir/data/notes")"
+  routine_tab_id="$(tab_id Routine)"
+  if [[ -z "$routine_tab_id" ]]; then
+    create_routine_tab "$workspace_id"
+  else
+    routine_pane_id="$(pane_id "$routine_tab_id" "$todo_dir")"
+    routine_notes_pane_id="$(pane_id "$routine_tab_id" "$todo_dir/data")"
+  fi
 fi
 
 # NOTE: 動いているペインに打ち込むとビューアへの入力になるため、止まっているペインだけで起動する。
 start_viewer() {
+  [[ -n "$1" ]] || return 0
   herdr pane process-info --pane "$1" | jq -e --arg s "$2" '.result.process_info.foreground_processes | any((.cmdline // "") | contains($s))' >/dev/null && return
   herdr pane run "$1" "$todo_dir/scripts/$2" >/dev/null
 }
 start_viewer "$todo_pane_id" todo-view
 start_viewer "$todo_notes_pane_id" todo-notes
+start_viewer "$routine_pane_id" routine-view
+start_viewer "$routine_notes_pane_id" routine-notes

@@ -12,6 +12,8 @@ TODO を手元の Markdown で持ち、Claude Code に操作させるための�
 - `data/active.md` — 未完了の TODO 一覧（未分類の Inbox と、アイゼンハワー・マトリクスの 4 象限）
 - `data/notes/<id>-<slug>.md` — 詳細・作業記録が必要な TODO のメモ。完了しても移動・削除しない
 - `data/archive.md` — 完了・中止した TODO の記録（先頭に追記する）
+- `data/routine.md` — 繰り返すことの一覧
+- `data/routines/<id>-<slug>/` — routine の `template.md` と記録（`log/YYYY-MM-DD.md`）。任意
 - `data/CLAUDE.md` — その `data/` だけの運用（繰り返す TODO の扱い、今日やることの選び方など）。任意。あれば従う
 - `demo/` — 表示確認用のダミーデータ（`scripts/todo-view demo/active.md` で見られる）。実データではない
 - `data.template/` — 空の `data/` の雛形。`install.sh` が `data/` が無いときにこれをコピーする
@@ -49,6 +51,10 @@ TODO を手元の Markdown で持ち、Claude Code に操作させるための�
 ## archive.md の書式
 
 完了した TODO は `- [x] <id> <name>`、やめた TODO は `- [-] <id> <name>（やめた理由）` の 1 行にして、`# Archive` の直下（先頭）に足す。
+
+## routine.md の書式
+
+テーブル 1 つ。列は `id | name | when | start | last`。id は `r1` の形で、TODO の id とは別系列。再利用しない。when は `毎日`・`月,木`・`毎月25日`。last は最後に済んだ日。済みにしても行は消さない。やめたら行を消し、archive.md に `- [-] r3 <name>（理由）` を足す。
 
 ## ID の規則
 
