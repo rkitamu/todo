@@ -10,7 +10,7 @@ TODO を手元の Markdown で持ち、Claude Code に操作させるための�
 ## ファイル構成
 
 - `data/active.md` — 未完了の TODO 一覧（未分類の Inbox と、アイゼンハワー・マトリクスの 4 象限）
-- `data/notes/<id>-<slug>.md` — 詳細・作業記録が必要な TODO のメモ。完了しても移動・削除しない
+- `data/notes/<id>-<slug>.md` — 全 TODO に作るメモ。完了しても移動・削除しない
 - `data/archive.md` — 完了・中止した TODO の記録（先頭に追記する）
 - `data/routine.md` — 繰り返すことの一覧
 - `data/routines/<id>-<slug>/` — routine の `template.md` と記録（`log/YYYY-MM-DD.md`）。任意
@@ -47,6 +47,20 @@ TODO を手元の Markdown で持ち、Claude Code に操作させるための�
 - Inbox は届いた順に並べ、新しい行は末尾に足す（位置は聞かない）。
 - 利用可能な status の一覧と色は `scripts/todo-view.toml` が正。新しい status を使うときはそこにも追記する。
 - `active.md` は `todo-view` が監視して色付きで表示している。書式を崩すと表示が壊れるので、テーブル以外の文章を書かない。
+
+## notes の雛形
+
+TODO を追加するときに、必ず次の雛形で `data/notes/<id>-<slug>.md` を作る。
+
+```
+## 目的
+（依頼に書かれたまま）
+
+## 発案と経緯
+（誰が・いつ・何をしていて。ユーザーの発言は原文のまま）
+
+## 作業記録
+```
 
 ## archive.md の書式
 
