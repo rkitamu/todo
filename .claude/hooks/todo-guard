@@ -13,6 +13,7 @@
 # NOTE: コマンドを文字列として読んでいるだけなので完全ではない（bash -c・python -c・変数展開・
 #       スクリプト内部の書き込みなどは見えない）。悪意のある回避を防ぐものではなく、
 #       うっかり役割を超えるのを止める柵として置いている。
+import io
 import json
 import os
 import re
@@ -37,7 +38,10 @@ OPAQUE = {"dd"}
 
 REDIRECT_OUT = {">", ">>", ">|", "&>", "&>>", ">&"}
 REDIRECT_IN = {"<", "<<", "<<<", "<&", "<<-"}
-SEPARATORS = {"&&", "||", ";", "|", "&", "\n", "|&", ";;", "(", ")"}
+# 区切りの文字は続くと 1 つのトークンになる（空行の \n\n、&& のあとの改行など）
+SEPARATOR_CHARS = set(";&|()\n")
+# うしろにコマンドが続く予約語
+KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
 SAFE_TARGETS = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
 
 
@@ -94,8 +98,18 @@ def strip_heredocs(command):
     return "\n".join(out)
 
 
+class KeepNewline(io.StringIO):
+    # shlex は # から行末までを readline で読み捨てる。改行まで捨てると次の行が
+    # 前のコマンドの引数に見えるので、改行だけ読み残して区切りにする。
+    def readline(self, size=-1):
+        line = super().readline(size)
+        if line.endswith("\n"):
+            self.seek(self.tell() - 1)
+        return line
+
+
 def tokenize(command):
-    lex = shlex.shlex(strip_heredocs(command), posix=True, punctuation_chars="();<>|&\n")
+    lex = shlex.shlex(KeepNewline(strip_heredocs(command)), posix=True, punctuation_chars="();<>|&\n")
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     return list(lex)
@@ -107,7 +121,7 @@ def split_commands(tokens):
     i = 0
     while i < len(tokens):
         t = tokens[i]
-        if t in SEPARATORS:
+        if t and set(t) <= SEPARATOR_CHARS:
             if words or targets:
                 commands.append((words, targets))
             words, targets = [], []
@@ -179,8 +193,8 @@ def check_bash(command, cwd, data_dir):
     for words, targets in split_commands(tokens):
         for t in targets:
             check_path(t, cwd, data_dir, "リダイレクト")
-        # 先頭の VAR=value・env・command・sudo などを読み飛ばす
-        while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]) or words[0] in ("env", "command", "builtin", "nohup", "time", "sudo", "exec")):
+        # 先頭の VAR=value・env・command・sudo や do・then などを読み飛ばす
+        while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]) or words[0] in ("env", "command", "builtin", "nohup", "time", "sudo", "exec") or words[0] in KEYWORDS):
             words = words[1:]
         if not words:
             continue
